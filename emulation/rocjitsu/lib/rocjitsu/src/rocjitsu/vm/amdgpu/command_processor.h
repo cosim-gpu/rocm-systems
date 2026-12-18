@@ -234,9 +234,14 @@ public:
   [[nodiscard]] QueuePrepareCloseStatus
   prepare_unregister_queue_registration(uint64_t registration_id) noexcept;
 
+  /// @brief Prepare one compute registration for in-place replacement (rejects faulted queues).
+  [[nodiscard]] QueuePrepareCloseStatus
+  prepare_replace_queue_registration(uint64_t registration_id) noexcept;
+
   /// @brief Stop pending execution once committed queue publication is complete.
   [[nodiscard]] QueuePrepareCloseStatus
-  prepare_preempt_queue_registration(uint64_t registration_id) noexcept;
+  prepare_preempt_queue_registration(uint64_t registration_id,
+                                     bool *cancelled_dispatched_work = nullptr) noexcept;
 
   /// @brief Register one DRM indirect-buffer submission queue.
   [[nodiscard]] bool register_drm_queue(ComputeQueueConfig config);
@@ -246,7 +251,8 @@ public:
   /// @brief Enqueue a DRM submission; return false if its queue is missing, non-DRM, or faulted.
   [[nodiscard]] bool submit_pm4(uint32_t queue_id, uint32_t process_id, Pm4Submission submission);
   /// @brief Remove the queue currently identified by the legacy routing tuple.
-  void unregister_queue(uint32_t queue_id, uint32_t process_id);
+  void unregister_queue(uint32_t queue_id, uint32_t process_id,
+                        bool *cancelled_dispatched_work = nullptr);
   void set_queue_cu_selection(uint32_t queue_id, uint32_t process_id,
                               const QueueCuSelection &enabled_cus);
 
@@ -648,9 +654,11 @@ private:
 
   uint64_t register_queue(ComputeQueueConfig queue, bool fanout_replica);
   [[nodiscard]] QueuePrepareCloseStatus
-  prepare_close_queue_registration(uint64_t registration_id, QueueCloseMode mode) noexcept;
-  [[nodiscard]] QueuePrepareCloseStatus close_queue_registration(uint64_t registration_id,
-                                                                 QueueCloseMode mode) noexcept;
+  prepare_close_queue_registration(uint64_t registration_id, QueueCloseMode mode,
+                                   bool *cancelled_dispatched_work = nullptr) noexcept;
+  [[nodiscard]] QueuePrepareCloseStatus
+  close_queue_registration(uint64_t registration_id, QueueCloseMode mode,
+                           bool *cancelled_dispatched_work = nullptr) noexcept;
 
   struct DispatchLaunchMetadata {
     std::array<uint32_t, 4> scratch_resource_descriptor{};

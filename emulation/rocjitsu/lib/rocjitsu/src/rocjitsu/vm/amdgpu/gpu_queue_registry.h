@@ -52,6 +52,8 @@ enum class QueueReconfigureStatus : uint8_t {
 enum class QueueCloseMode : uint8_t {
   /// Preserve committed state that still needs externally visible publication.
   Graceful,
+  /// Replace an existing queue in place; rejects faulted or busy queues.
+  Replace,
   /// Stop unfinished execution after committed publication state is clear.
   Preempt,
   /// Cancel all retained execution state during reset or frontend teardown.
@@ -73,10 +75,16 @@ enum class QueueCloseStatus : uint8_t {
   Stale,
 };
 
+/// @brief Execution state reported when a binding closes via preemption.
+struct QueuePreemptionState {
+  bool cancelled_dispatched_work = false;
+};
+
 class QueueCloseResult {
 public:
   bool found = false;
   QueueCloseStatus status = QueueCloseStatus::Stale;
+  QueuePreemptionState preemption{};
 
   /// @brief Whether the queue was removed and its binding was destroyed.
   explicit operator bool() const { return found && status == QueueCloseStatus::Closed; }
@@ -165,9 +173,18 @@ public:
     return QueuePrepareCloseStatus::Ready;
   }
 
+  /// @brief Atomically prepare this binding for in-place queue replacement.
+  /// @details Rejects faulted queues so replacement cannot discard terminal state
+  /// without an explicit removal/save cycle.
+  [[nodiscard]] virtual QueuePrepareCloseStatus prepare_replace_close() noexcept {
+    return prepare_close();
+  }
+
   /// @brief Prepare explicit queue preemption without losing committed publication.
   /// @details Bindings without preemption support retain graceful close behavior.
-  [[nodiscard]] virtual QueuePrepareCloseStatus prepare_preempt_close() noexcept {
+  [[nodiscard]] virtual QueuePrepareCloseStatus
+  prepare_preempt_close(QueuePreemptionState &state) noexcept {
+    state = {};
     return prepare_close();
   }
 
@@ -222,6 +239,7 @@ struct QueueRegistrationRequest {
   /// Software exception route, independent of packet mailbox interrupts.
   InterruptSink exception_event_sink{};
   uint32_t engine_id = 0;
+  bool initially_terminal = false;
   bool xcd_fanout = false;
   QueueType type = QueueType::Compute;
   QueuePacketFormat packet_format = QueuePacketFormat::Aql;

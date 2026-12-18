@@ -1505,7 +1505,13 @@ void CommandProcessor::drain_doorbell_inbox() {
     const std::vector<ComputeQueueRecord>::iterator queue = std::ranges::find(
         compute_queues_, notification.registration_id, &ComputeQueueRecord::registration_id);
     if (queue != compute_queues_.end()) {
-      queue->last_doorbell = notification.value;
+      if (queue->packet_format == QueuePacketFormat::Aql &&
+          queue->doorbell_mode == QueueDoorbellMode::Explicit &&
+          queue->last_doorbell != ~uint64_t(0)) {
+        queue->last_doorbell = std::max(queue->last_doorbell, notification.value);
+      } else {
+        queue->last_doorbell = notification.value;
+      }
     }
   }
 }
@@ -1600,13 +1606,18 @@ CommandProcessor::prepare_unregister_queue_registration(uint64_t registration_id
 }
 
 QueuePrepareCloseStatus
-CommandProcessor::prepare_preempt_queue_registration(uint64_t registration_id) noexcept {
-  return prepare_close_queue_registration(registration_id, QueueCloseMode::Preempt);
+CommandProcessor::prepare_replace_queue_registration(uint64_t registration_id) noexcept {
+  return prepare_close_queue_registration(registration_id, QueueCloseMode::Replace);
 }
 
-QueuePrepareCloseStatus
-CommandProcessor::prepare_close_queue_registration(uint64_t registration_id,
-                                                   QueueCloseMode mode) noexcept {
+QueuePrepareCloseStatus CommandProcessor::prepare_preempt_queue_registration(
+    uint64_t registration_id, bool *cancelled_dispatched_work) noexcept {
+  return prepare_close_queue_registration(registration_id, QueueCloseMode::Preempt,
+                                          cancelled_dispatched_work);
+}
+
+QueuePrepareCloseStatus CommandProcessor::prepare_close_queue_registration(
+    uint64_t registration_id, QueueCloseMode mode, bool *cancelled_dispatched_work) noexcept {
   if (!engine()) {
     std::lock_guard lock(hw_queue_mutex_);
     for (auto &queue : compute_queues_) {
@@ -1614,7 +1625,7 @@ CommandProcessor::prepare_close_queue_registration(uint64_t registration_id,
     }
     service_command_streams(0);
   }
-  return close_queue_registration(registration_id, mode);
+  return close_queue_registration(registration_id, mode, cancelled_dispatched_work);
 }
 
 bool CommandProcessor::unregister_queue_registration(uint64_t registration_id) {
@@ -1622,14 +1633,17 @@ bool CommandProcessor::unregister_queue_registration(uint64_t registration_id) {
          QueuePrepareCloseStatus::Ready;
 }
 
-QueuePrepareCloseStatus CommandProcessor::close_queue_registration(uint64_t registration_id,
-                                                                   QueueCloseMode mode) noexcept {
+QueuePrepareCloseStatus CommandProcessor::close_queue_registration(
+    uint64_t registration_id, QueueCloseMode mode, bool *cancelled_dispatched_work) noexcept {
   if (registration_id == 0) {
     return QueuePrepareCloseStatus::Faulted;
   }
 
   bool drop_replicas = false;
   bool retry_close = false;
+  bool cancelled_work = false;
+  std::vector<std::shared_ptr<std::atomic<bool>>> shared_effect_flags;
+  std::vector<std::shared_ptr<GridCompletion>> shared_grid_completions;
   uint32_t queue_id = 0;
   uint32_t process_id = 0;
   {
@@ -1650,6 +1664,7 @@ QueuePrepareCloseStatus CommandProcessor::close_queue_registration(uint64_t regi
     }
     if (mode != QueueCloseMode::ForceCancel) {
       if (queue->publication_faulted || queue->command_fault_pending ||
+          (mode == QueueCloseMode::Replace && queue->faulted) ||
           (queue->faulted && (!queue->entries.empty() || !queue->dispatches.entries.empty()))) {
         return QueuePrepareCloseStatus::Faulted;
       }
@@ -1660,13 +1675,34 @@ QueuePrepareCloseStatus CommandProcessor::close_queue_registration(uint64_t regi
                     // must delay that removal.
                     queue->scratch_request.publication_pending() ||
                     queue->scratch_reclaim.active() ||
-                    (mode == QueueCloseMode::Graceful && queue->has_pending_commands());
+                    ((mode == QueueCloseMode::Graceful || mode == QueueCloseMode::Replace) &&
+                     queue->has_pending_commands());
     }
     if (!retry_close) {
       queue_id = queue->queue_id;
       process_id = queue->process_id;
-      cancel_queue_dispatches(*queue);
       drop_replicas = queue->xcd_fanout;
+      if (cancelled_dispatched_work != nullptr) {
+        cancelled_work =
+            queue->faulted ||
+            std::ranges::any_of(queue->entries, [](const DispatchEntry &entry) {
+              return (entry.kind == DispatchPacketKind::Kernel && entry.dispatched_wgs > 0) ||
+                     entry.execution_begun || entry.completion_notified || entry.grid_faulted() ||
+                     (entry.execution_effect_possible &&
+                      entry.execution_effect_possible->load(std::memory_order_acquire));
+            });
+        if (drop_replicas) {
+          for (const DispatchEntry &entry : queue->entries) {
+            if (entry.execution_effect_possible) {
+              shared_effect_flags.push_back(entry.execution_effect_possible);
+            }
+            if (entry.grid_completion) {
+              shared_grid_completions.push_back(entry.grid_completion);
+            }
+          }
+        }
+      }
+      cancel_queue_dispatches(*queue);
       for (const DispatchEntry &entry : queue->entries) {
         dispatch_launch_metadata_.erase(entry.dispatch_id);
       }
@@ -1704,9 +1740,31 @@ QueuePrepareCloseStatus CommandProcessor::close_queue_registration(uint64_t regi
     const auto num_xcds = static_cast<uint32_t>(xcd_peers_.size());
     for (uint32_t rank = 0; rank < num_xcds; ++rank) {
       if (rank != xcd_rank_) {
-        xcd_peers_[rank]->unregister_queue(queue_id, process_id);
+        bool peer_cancelled = false;
+        xcd_peers_[rank]->unregister_queue(
+            queue_id, process_id, cancelled_dispatched_work != nullptr ? &peer_cancelled : nullptr);
+        cancelled_work = cancelled_work || peer_cancelled;
       }
     }
+    if (cancelled_dispatched_work != nullptr && !cancelled_work) {
+      for (const auto &effect : shared_effect_flags) {
+        if (effect->load(std::memory_order_acquire)) {
+          cancelled_work = true;
+          break;
+        }
+      }
+    }
+    if (cancelled_dispatched_work != nullptr && !cancelled_work) {
+      for (const auto &grid : shared_grid_completions) {
+        if (grid->faulted()) {
+          cancelled_work = true;
+          break;
+        }
+      }
+    }
+  }
+  if (cancelled_dispatched_work != nullptr) {
+    *cancelled_dispatched_work = cancelled_work;
   }
 
   // Reap the monitor when the last host queue is removed. This runs after
@@ -1723,7 +1781,8 @@ QueuePrepareCloseStatus CommandProcessor::close_queue_registration(uint64_t regi
   return QueuePrepareCloseStatus::Ready;
 }
 
-void CommandProcessor::unregister_queue(uint32_t queue_id, uint32_t process_id) {
+void CommandProcessor::unregister_queue(uint32_t queue_id, uint32_t process_id,
+                                        bool *cancelled_dispatched_work) {
   uint64_t registration_id = 0;
   {
     std::lock_guard<std::recursive_mutex> lock(hw_queue_mutex_);
@@ -1732,7 +1791,8 @@ void CommandProcessor::unregister_queue(uint32_t queue_id, uint32_t process_id) 
       registration_id = queue->registration_id;
     }
   }
-  (void)unregister_queue_registration(registration_id);
+  (void)close_queue_registration(registration_id, QueueCloseMode::ForceCancel,
+                                 cancelled_dispatched_work);
 }
 
 void CommandProcessor::set_queue_cu_selection(uint32_t queue_id, uint32_t process_id,

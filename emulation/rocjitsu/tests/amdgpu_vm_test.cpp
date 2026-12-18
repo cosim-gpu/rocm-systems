@@ -7471,6 +7471,124 @@ TEST(CommandProcessorTest, AqlPublicationAcceptsOutOfOrderDoorbells) {
   }
 }
 
+TEST(CommandProcessorTest, ExplicitAqlDoorbellIsMonotonicAcrossOutOfOrderRings) {
+  constexpr uint32_t kQueueId = 19;
+  constexpr uint32_t kCapacity = 4;
+  constexpr uint64_t kRing = 0xF00F0000;
+  constexpr uint64_t kReadPointer = kRing + kCapacity * amdgpu::kAqlPacketBytes;
+  constexpr uint64_t kWritePointer = kReadPointer + 8;
+  constexpr uint64_t kFirstSignal = kWritePointer + 64;
+  constexpr uint64_t kSecondSignal = kFirstSignal + 64;
+
+  VmFixture fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.initialize("cdna4", /*num_cus=*/1));
+  const uint64_t first_slot_init = kRing + (5 % kCapacity) * amdgpu::kAqlPacketBytes;
+  const uint64_t second_slot_init = kRing + (6 % kCapacity) * amdgpu::kAqlPacketBytes;
+  fixture.mem()->write32(first_slot_init, HSA_PACKET_TYPE_INVALID);
+  fixture.mem()->write32(second_slot_init, HSA_PACKET_TYPE_INVALID);
+  fixture.mem()->write64(kReadPointer, 5);
+  fixture.mem()->write64(kWritePointer, 7);
+  fixture.mem()->write64(kFirstSignal + 8, 1);
+  fixture.mem()->write64(kSecondSignal + 8, 1);
+
+  amdgpu::ComputeQueueConfig queue{};
+  queue.queue_id = kQueueId;
+  queue.ring_base_va = kRing;
+  queue.ring_size = kCapacity * amdgpu::kAqlPacketBytes;
+  queue.read_ptr_va = kReadPointer;
+  queue.write_ptr_va = kWritePointer;
+  queue.doorbell_mode = amdgpu::QueueDoorbellMode::Explicit;
+  queue.last_doorbell = UINT64_MAX;
+  const uint64_t registration = fixture.cp()->register_queue(std::move(queue));
+  ASSERT_NE(registration, 0u);
+
+  const uint64_t first_slot = kRing + (5 % kCapacity) * amdgpu::kAqlPacketBytes;
+  const uint64_t second_slot = kRing + (6 % kCapacity) * amdgpu::kAqlPacketBytes;
+  hsa_barrier_and_packet_t packet{};
+  packet.header = HSA_PACKET_TYPE_BARRIER_AND;
+  packet.completion_signal.handle = kSecondSignal;
+  fixture.mem()->load_image(reinterpret_cast<const uint8_t *>(&packet), sizeof(packet), second_slot);
+  // Restore / higher producer rings 6 first; slot 5 is still invalid.
+  fixture.cp()->notify_queue_doorbell(registration, 6);
+  ASSERT_TRUE(fixture.engine->step());
+  EXPECT_EQ(fixture.cp()->queue_last_doorbell_for_test(registration), 6u);
+  EXPECT_EQ(fixture.mem()->read64(kReadPointer), 5u);
+
+  // Lower producer publishes slot 5 and rings 5 out of order; admission bound
+  // must remain >= 6 so slot 6 is not stranded.
+  packet.completion_signal.handle = kFirstSignal;
+  fixture.mem()->load_image(reinterpret_cast<const uint8_t *>(&packet), sizeof(packet), first_slot);
+  fixture.cp()->notify_queue_doorbell(registration, 5);
+  fixture.engine->run();
+  EXPECT_EQ(fixture.cp()->queue_last_doorbell_for_test(registration), 6u);
+  EXPECT_EQ(fixture.mem()->read64(kReadPointer), 7u);
+  EXPECT_EQ(fixture.mem()->read64(kFirstSignal + 8), 0u);
+  EXPECT_EQ(fixture.mem()->read64(kSecondSignal + 8), 0u);
+}
+
+TEST(CommandProcessorTest, InitiallyTerminalAqlQueueBlocksDoorbellsAndClosesCleanly) {
+  constexpr uint32_t kQueueId = 21;
+  constexpr uint32_t kCapacity = 4;
+  constexpr uint64_t kRing = 0xF00E0000;
+  constexpr uint64_t kReadPointer = kRing + kCapacity * amdgpu::kAqlPacketBytes;
+  constexpr uint64_t kWritePointer = kReadPointer + 8;
+  constexpr uint64_t kSignal = kWritePointer + 64;
+
+  VmFixture fixture;
+  ASSERT_NO_FATAL_FAILURE(fixture.initialize("cdna4", /*num_cus=*/1));
+  fixture.mem()->write64(kReadPointer, 0);
+  fixture.mem()->write64(kWritePointer, 1);
+  fixture.mem()->write64(kSignal + 8, 1);
+  hsa_barrier_and_packet_t packet{};
+  packet.header = HSA_PACKET_TYPE_BARRIER_AND;
+  packet.completion_signal.handle = kSignal;
+  fixture.mem()->load_image(reinterpret_cast<const uint8_t *>(&packet), sizeof(packet), kRing);
+
+  amdgpu::ComputeQueueConfig queue{};
+  queue.queue_id = kQueueId;
+  queue.ring_base_va = kRing;
+  queue.ring_size = kCapacity * amdgpu::kAqlPacketBytes;
+  queue.read_ptr_va = kReadPointer;
+  queue.write_ptr_va = kWritePointer;
+  queue.doorbell_mode = amdgpu::QueueDoorbellMode::Explicit;
+  queue.last_doorbell = UINT64_MAX;
+  queue.initially_terminal = true;
+  const uint64_t registration = fixture.cp()->register_queue(std::move(queue));
+  ASSERT_NE(registration, 0u);
+
+  // Subsequent doorbells must not execute slot 0.
+  fixture.cp()->notify_queue_doorbell(registration, 0);
+  fixture.engine->run();
+  EXPECT_EQ(fixture.mem()->read64(kReadPointer), 0u);
+  EXPECT_EQ(fixture.mem()->read64(kSignal + 8), 1u);
+
+  // Replace close must reject a faulted/terminal queue so in-place ADD_QUEUE
+  // replacement cannot discard terminal state without REMOVE_QUEUE.
+  EXPECT_EQ(fixture.cp()->prepare_replace_queue_registration(registration),
+            amdgpu::QueuePrepareCloseStatus::Faulted);
+
+  // Graceful close on a drained faulted/terminal queue still succeeds cleanly.
+  EXPECT_EQ(fixture.cp()->prepare_unregister_queue_registration(registration),
+            amdgpu::QueuePrepareCloseStatus::Ready);
+
+  // Re-registering as initially_terminal and closing via Preempt also succeeds cleanly.
+  amdgpu::ComputeQueueConfig preempt_queue{};
+  preempt_queue.queue_id = kQueueId + 1;
+  preempt_queue.ring_base_va = kRing;
+  preempt_queue.ring_size = kCapacity * amdgpu::kAqlPacketBytes;
+  preempt_queue.read_ptr_va = kReadPointer;
+  preempt_queue.write_ptr_va = kWritePointer;
+  preempt_queue.doorbell_mode = amdgpu::QueueDoorbellMode::Explicit;
+  preempt_queue.last_doorbell = UINT64_MAX;
+  preempt_queue.initially_terminal = true;
+  const uint64_t preempt_reg = fixture.cp()->register_queue(std::move(preempt_queue));
+  ASSERT_NE(preempt_reg, 0u);
+  bool cancelled = false;
+  EXPECT_EQ(fixture.cp()->prepare_preempt_queue_registration(preempt_reg, &cancelled),
+            amdgpu::QueuePrepareCloseStatus::Ready);
+  EXPECT_TRUE(cancelled);
+}
+
 TEST(CommandProcessorTest, AqlReservationsWaitForRingSlotRetirement) {
   constexpr uint32_t kQueueId = 20;
   constexpr uint32_t kCapacity = 4;
