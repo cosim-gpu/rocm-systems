@@ -95,6 +95,7 @@ struct ComputeQueueConfig {
   std::optional<uint64_t> initial_consumer_cursor = std::nullopt;
   Pm4PacketCallbacks packet_callbacks{};
   /// DRM supplies command buffers directly rather than a user-mode ring.
+  bool initially_terminal = false;
   bool submission_queue = false;
   uint32_t scheduling_percentage = 100;
 };
@@ -777,7 +778,7 @@ struct ComputeQueueRecord : ComputeQueueConfig {
   /// happened, which is the same lie the faulted copy was stopped from telling.
   /// The model therefore contains the failure to this queue until its owner
   /// tears it down; fault notification is handled separately.
-  bool faulted = false;
+  bool faulted = initially_terminal;
   bool debug_suspended = false;
   bool runtime_suspended = scheduling_percentage == 0;
   bool exception_suspended = false;

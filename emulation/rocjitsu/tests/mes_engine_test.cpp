@@ -21,6 +21,7 @@ RJ_DIAGNOSTIC_POP
 #include <cstring>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,8 +44,10 @@ struct RecordingBindingState {
   uint32_t destructions = 0;
   bool reject_next = false;
   bool busy_on_graceful_close = false;
+  bool replace_close_faulted = false;
   rocjitsu::amdgpu::QueuePrepareCloseStatus preempt_close_status =
       rocjitsu::amdgpu::QueuePrepareCloseStatus::Ready;
+  bool preempt_cancelled_dispatched_work = false;
   uint32_t preempt_close_calls = 0;
 };
 
@@ -69,8 +72,19 @@ public:
                                           : rocjitsu::amdgpu::QueuePrepareCloseStatus::Ready;
   }
 
-  rocjitsu::amdgpu::QueuePrepareCloseStatus prepare_preempt_close() noexcept override {
+  rocjitsu::amdgpu::QueuePrepareCloseStatus prepare_replace_close() noexcept override {
+    if (state_->replace_close_faulted) {
+      return rocjitsu::amdgpu::QueuePrepareCloseStatus::Faulted;
+    }
+    return prepare_close();
+  }
+
+  rocjitsu::amdgpu::QueuePrepareCloseStatus
+  prepare_preempt_close(rocjitsu::amdgpu::QueuePreemptionState &state) noexcept override {
     ++state_->preempt_close_calls;
+    if (state_->preempt_close_status == rocjitsu::amdgpu::QueuePrepareCloseStatus::Ready) {
+      state.cancelled_dispatched_work = state_->preempt_cancelled_dispatched_work;
+    }
     return state_->preempt_close_status;
   }
 
@@ -129,6 +143,14 @@ class MesTestMemory final : public rocjitsu::amdgpu::PhysicalMemoryAccess {
 public:
   rocjitsu::amdgpu::VmAccessOutcome read(rocjitsu::amdgpu::VmMemoryDomain, uint64_t address,
                                          std::span<std::byte> bytes) override {
+    if (persistent_unavailable_read_ && *persistent_unavailable_read_ == address) {
+      return rocjitsu::amdgpu::VmAccessOutcome::Unavailable;
+    }
+    if (read_failure_ && read_failure_->first == address) {
+      const auto outcome = read_failure_->second;
+      read_failure_.reset();
+      return outcome;
+    }
     if (!contains(address, bytes.size())) {
       return rocjitsu::amdgpu::VmAccessOutcome::Faulted;
     }
@@ -138,9 +160,10 @@ public:
 
   rocjitsu::amdgpu::VmAccessOutcome write(rocjitsu::amdgpu::VmMemoryDomain, uint64_t address,
                                           std::span<const std::byte> bytes) override {
-    if (unavailable_write_ && *unavailable_write_ == address) {
-      unavailable_write_.reset();
-      return rocjitsu::amdgpu::VmAccessOutcome::Unavailable;
+    if (write_failure_ && write_failure_->first == address) {
+      const auto outcome = write_failure_->second;
+      write_failure_.reset();
+      return outcome;
     }
     if (!contains(address, bytes.size())) {
       return rocjitsu::amdgpu::VmAccessOutcome::Faulted;
@@ -162,15 +185,31 @@ public:
     return std::bit_cast<T>(bytes);
   }
 
-  void make_next_write_unavailable(uint64_t address) { unavailable_write_ = address; }
+  void make_next_write_unavailable(uint64_t address) {
+    write_failure_.emplace(address, rocjitsu::amdgpu::VmAccessOutcome::Unavailable);
+  }
+  void fail_next_write(uint64_t address, rocjitsu::amdgpu::VmAccessOutcome outcome) {
+    write_failure_.emplace(address, outcome);
+  }
+  void make_next_read_unavailable(uint64_t address) {
+    read_failure_.emplace(address, rocjitsu::amdgpu::VmAccessOutcome::Unavailable);
+  }
+  void fail_next_read(uint64_t address, rocjitsu::amdgpu::VmAccessOutcome outcome) {
+    read_failure_.emplace(address, outcome);
+  }
+  void set_persistent_unavailable_read(std::optional<uint64_t> address) {
+    persistent_unavailable_read_ = address;
+  }
 
 private:
   bool contains(uint64_t address, std::size_t size) const {
     return address <= bytes_.size() && size <= bytes_.size() - address;
   }
 
-  std::vector<std::byte> bytes_ = std::vector<std::byte>(0x4000);
-  std::optional<uint64_t> unavailable_write_;
+  std::vector<std::byte> bytes_ = std::vector<std::byte>(0xa000);
+  std::optional<std::pair<uint64_t, rocjitsu::amdgpu::VmAccessOutcome>> write_failure_;
+  std::optional<std::pair<uint64_t, rocjitsu::amdgpu::VmAccessOutcome>> read_failure_;
+  std::optional<uint64_t> persistent_unavailable_read_;
 };
 
 class MesEngineStateTest : public ::testing::Test {
@@ -602,6 +641,228 @@ TEST_F(MesEngineStateTest, FailedComputeRegistrationAndGfxQueueDoNotCommit) {
   EXPECT_EQ(notify(kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Faulted);
   EXPECT_EQ(engine_.active_queues(), 0u);
   EXPECT_EQ(load<uint64_t>(kReadPointer), 0u);
+}
+
+TEST_F(MesEngineStateTest, AqlQueueRestoreDispatchesPendingWorkOnce) {
+  constexpr uint64_t kReadable = uint64_t{1} << 5;
+  constexpr uint64_t kWriteable = uint64_t{1} << 6;
+  constexpr uint64_t kIsPte = uint64_t{1} << 63;
+  constexpr uint64_t kLeafFlags = 0x1 | kReadable | kWriteable | kIsPte;
+  constexpr uint64_t kPdb2 = 0x4000;
+  constexpr uint64_t kPdb1 = 0x5000;
+  constexpr uint64_t kPdb0 = 0x6000;
+  constexpr uint64_t kPtb = 0x7000;
+  constexpr uint64_t kRptrPhys = 0x8000;
+  constexpr uint64_t kWptrPagePhys = 0x9000;
+  constexpr uint64_t kWptrPhys = kWptrPagePhys + offsetof(amd_queue_t, write_dispatch_id);
+
+  // Five-level GC 12.1 process page table mapping virtual pages 0x11 and 0x12.
+  memory_->store<uint64_t>(kProcessPageTable, kPdb2 | 0x1);
+  memory_->store<uint64_t>(kPdb2, kPdb1 | 0x1);
+  memory_->store<uint64_t>(kPdb1, kPdb0 | 0x1);
+  memory_->store<uint64_t>(kPdb0, kPtb | 0x1);
+  memory_->store<uint64_t>(kPtb + 0x11 * sizeof(uint64_t), kRptrPhys | kLeafFlags);
+  memory_->store<uint64_t>(kPtb + 0x12 * sizeof(uint64_t), kWptrPagePhys | kLeafFlags);
+
+  const auto ring_frame = [](uint32_t slot) {
+    return kRing + (slot % 4) * kFrameDwords * sizeof(uint32_t);
+  };
+
+  // Idle queue at add time produces no submission.
+  write_compute_add_frame(ring_frame(0), true, 1);
+  ASSERT_EQ(notify(kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  EXPECT_TRUE(bindings_.aql->submissions.empty());
+
+  // Evict the queue.
+  const uint64_t remove_frame = ring_frame(1);
+  write_remove_frame(remove_frame, 2);
+  store<uint32_t>(remove_frame + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  ASSERT_EQ(notify(2 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  ASSERT_EQ(engine_.active_queues(), 0u);
+
+  // Doorbell arriving while unmapped is ignored; pointers advance in memory.
+  memory_->store<uint64_t>(kRptrPhys, 5);
+  memory_->store<uint64_t>(kWptrPhys, 6);
+  EXPECT_EQ(engine_.notify_doorbell(kComputeDoorbell, 5, std::nullopt,
+                                    rocjitsu::amdgpu::MesDoorbellContext({}, 0x1234, 7)),
+            rocjitsu::amdgpu::MesDoorbellDisposition::Ignored);
+  EXPECT_TRUE(bindings_.aql->submissions.empty());
+
+  // A transient pointer-read failure retries the probe before completion, and
+  // a completion retry does not duplicate the submission.
+  write_compute_add_frame(ring_frame(2), true, 3);
+  memory_->make_next_read_unavailable(kWptrPhys);
+  memory_->make_next_write_unavailable(physical(kCompletion));
+  EXPECT_EQ(notify(3 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Retry);
+  EXPECT_TRUE(bindings_.aql->submissions.empty());
+  EXPECT_EQ(notify(3 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Retry);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5}));
+  EXPECT_EQ(notify(3 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5}));
+
+  // Preempting a queue that had already dispatched work persists CP_HQD_ERROR
+  // in the MQD so restores and repeated ADD_QUEUE without REMOVE_QUEUE stay
+  // terminal and cannot replay partial side effects.
+  constexpr uint64_t kMqdError = kMqd + 179 * sizeof(uint32_t);
+  bindings_.aql->preempt_cancelled_dispatched_work = true;
+  const uint64_t remove_frame2 = ring_frame(3);
+  write_remove_frame(remove_frame2, 4);
+  store<uint32_t>(remove_frame2 + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  ASSERT_EQ(notify(4 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  bindings_.aql->preempt_cancelled_dispatched_work = false;
+  EXPECT_NE(load<uint32_t>(kMqdError), 0u);
+
+  memory_->store<uint64_t>(kRptrPhys, 6);
+  memory_->store<uint64_t>(kWptrPhys, 7);
+  write_compute_add_frame(ring_frame(4), true, 5);
+  EXPECT_EQ(notify(5 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  ASSERT_FALSE(bindings_.aql->requests.empty());
+  EXPECT_TRUE(bindings_.aql->requests.back().initially_terminal);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5}));
+
+  // Repeated ADD_QUEUE for the same MQD without an intervening REMOVE_QUEUE
+  // must stay terminal and must not resume the unretired packet.
+  write_compute_add_frame(ring_frame(5), true, 6);
+  EXPECT_EQ(notify(6 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  EXPECT_TRUE(bindings_.aql->requests.back().initially_terminal);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5}));
+
+  // Destroying the queue and creating a fresh MQD (CP_HQD_ERROR zeroed as in
+  // init_mqd) reusing the same PASID, ring, rptr, and MQD address is not poisoned.
+  const uint64_t remove_frame3 = ring_frame(6);
+  write_remove_frame(remove_frame3, 7);
+  store<uint32_t>(remove_frame3 + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  ASSERT_EQ(notify(7 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  store<uint32_t>(kMqdError, 0);
+
+  write_compute_add_frame(ring_frame(7), true, 8);
+  EXPECT_EQ(notify(8 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  EXPECT_FALSE(bindings_.aql->requests.back().initially_terminal);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5, 6}));
+
+  // Keep PASID 7 address space alive via a sibling SDMA queue while another MES
+  // ring removes the compute queue during a persistent Unavailable pointer probe.
+  // Retrying the original frame must drop the obsolete resume before probing.
+  const uint64_t remove_frame4 = ring_frame(8);
+  write_remove_frame(remove_frame4, 9);
+  store<uint32_t>(remove_frame4 + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  ASSERT_EQ(notify(9 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+
+  write_sdma_add_frame(ring_frame(9), 10);
+  ASSERT_EQ(notify(10 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+
+  write_compute_add_frame(ring_frame(10), true, 11);
+  memory_->set_persistent_unavailable_read(kWptrPhys);
+  EXPECT_EQ(notify(11 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Retry);
+
+  // Second MES ring removes the compute queue while the sibling SDMA queue
+  // keeps PASID 7 alive and kWptrPhys remains persistently Unavailable.
+  write_remove_frame(kSchedulerRing, 12);
+  store<uint32_t>(kSchedulerRing + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  const rocjitsu::amdgpu::MesKernelQueue sched_queue{
+      .ring_base = kSchedulerRing,
+      .read_pointer_address = kSchedulerReadPointer,
+      .write_pointer_address = 0,
+      .ring_dwords = 256,
+      .doorbell_offset = kSchedulerDoorbell,
+      .active = true};
+  EXPECT_EQ(engine_.notify_doorbell(
+                kSchedulerDoorbell, kFrameDwords, sched_queue,
+                rocjitsu::amdgpu::MesDoorbellContext([memory = memory_]() { return memory; },
+                                                     0x1234, 7)),
+            rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+
+  EXPECT_EQ(notify(11 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  memory_->set_persistent_unavailable_read(std::nullopt);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5, 6}));
+  EXPECT_TRUE(faults_.empty());
+
+  // Direct ADD_QUEUE replacement of a faulted queue without an intervening
+  // REMOVE_QUEUE must fail atomically via QueueCloseMode::Replace, keeping the
+  // existing queue intact and preventing replay of the unretired packet.
+  store<uint32_t>(kMqdError, 0);
+  write_compute_add_frame(ring_frame(11), true, 13);
+  ASSERT_EQ(notify(12 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+  EXPECT_FALSE(bindings_.aql->requests.back().initially_terminal);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5, 6, 6}));
+
+  bindings_.aql->replace_close_faulted = true;
+  write_compute_add_frame(ring_frame(12), true, 14);
+  EXPECT_EQ(notify(13 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Faulted);
+  bindings_.aql->replace_close_faulted = false;
+  EXPECT_EQ(load<uint64_t>(kCompletion), 13u);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5, 6, 6}));
+
+  // A terminal pointer-read failure after valid page-table translation must
+  // fail the MES frame instead of silently acknowledging restoration.
+  const uint64_t remove_frame5 = ring_frame(12);
+  write_remove_frame(remove_frame5, 15);
+  store<uint32_t>(remove_frame5 + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+  ASSERT_EQ(notify(13 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
+
+  write_compute_add_frame(ring_frame(13), true, 16);
+  memory_->fail_next_read(kWptrPhys, rocjitsu::amdgpu::VmAccessOutcome::Faulted);
+  EXPECT_EQ(notify(14 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Faulted);
+  EXPECT_EQ(load<uint64_t>(kCompletion), 15u);
+  EXPECT_EQ(bindings_.aql->submissions, (std::vector<uint64_t>{5, 6, 6}));
+}
+
+TEST_F(MesEngineStateTest, SecondRingCannotRestoreComputeMqdWithPendingErrorSave) {
+  using rocjitsu::amdgpu::MesDoorbellDisposition;
+  using rocjitsu::amdgpu::VmAccessOutcome;
+  constexpr uint64_t kMqdError = kMqd + 179 * sizeof(uint32_t);
+  constexpr uint64_t kRemove = kRing + kFrameDwords * sizeof(uint32_t);
+  const auto restore = [&] {
+    const rocjitsu::amdgpu::MesKernelQueue sched_queue{
+        .ring_base = kSchedulerRing,
+        .read_pointer_address = kSchedulerReadPointer,
+        .write_pointer_address = 0,
+        .ring_dwords = 256,
+        .doorbell_offset = kSchedulerDoorbell,
+        .active = true};
+    return engine_.notify_doorbell(
+        kSchedulerDoorbell, kFrameDwords, sched_queue,
+        rocjitsu::amdgpu::MesDoorbellContext([memory = memory_]() { return memory; }, 0x1234, 7));
+  };
+
+  for (const bool fault_on_retry : {false, true}) {
+    SCOPED_TRACE(fault_on_retry);
+    store<uint64_t>(kReadPointer, 0);
+    store<uint64_t>(kSchedulerReadPointer, 0);
+    store<uint32_t>(kMqdError, 0);
+    write_compute_add_frame(kRing, true, 1);
+    write_compute_add_frame(kSchedulerRing, true, 3);
+    write_remove_frame(kRemove, 2);
+    store<uint32_t>(kRemove + sizeof(uint32_t), kComputeDoorbell / sizeof(uint32_t));
+    ASSERT_EQ(notify(kFrameDwords), MesDoorbellDisposition::Complete);
+
+    bindings_.aql->preempt_cancelled_dispatched_work = true;
+    memory_->make_next_write_unavailable(physical(kMqdError));
+    ASSERT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Retry);
+    bindings_.aql->preempt_cancelled_dispatched_work = false;
+    EXPECT_EQ(restore(), MesDoorbellDisposition::Retry);
+    EXPECT_EQ(engine_.active_queues(), 0u);
+    EXPECT_EQ(load<uint64_t>(kCompletion), 1u);
+    EXPECT_EQ(load<uint64_t>(kSchedulerReadPointer), 0u);
+
+    if (fault_on_retry) {
+      memory_->fail_next_write(physical(kMqdError), VmAccessOutcome::Faulted);
+      EXPECT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Faulted);
+      EXPECT_EQ(restore(), MesDoorbellDisposition::Faulted);
+      EXPECT_EQ(engine_.active_queues(), 0u);
+      EXPECT_EQ(load<uint64_t>(kCompletion), 1u);
+      EXPECT_EQ(load<uint64_t>(kReadPointer), kFrameDwords);
+      EXPECT_EQ(load<uint64_t>(kSchedulerReadPointer), 0u);
+    } else {
+      ASSERT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Complete);
+      EXPECT_NE(load<uint32_t>(kMqdError), 0u);
+      ASSERT_EQ(restore(), MesDoorbellDisposition::Complete);
+      EXPECT_EQ(engine_.active_queues(), 1u);
+      EXPECT_TRUE(bindings_.aql->requests.back().initially_terminal);
+      EXPECT_EQ(load<uint64_t>(kCompletion), 3u);
+    }
+    ASSERT_TRUE(engine_.reset());
+  }
 }
 
 } // namespace

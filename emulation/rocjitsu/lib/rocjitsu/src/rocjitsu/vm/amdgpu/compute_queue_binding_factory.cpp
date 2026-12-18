@@ -35,13 +35,28 @@ public:
     return status;
   }
 
-  QueuePrepareCloseStatus prepare_preempt_close() noexcept override {
+  QueuePrepareCloseStatus prepare_replace_close() noexcept override {
     if (registration_id_ == 0) {
       return QueuePrepareCloseStatus::Ready;
     }
     const QueuePrepareCloseStatus status =
-        command_processor_.prepare_preempt_queue_registration(registration_id_);
+        command_processor_.prepare_replace_queue_registration(registration_id_);
     if (status == QueuePrepareCloseStatus::Ready) {
+      registration_id_ = 0;
+    }
+    return status;
+  }
+
+  QueuePrepareCloseStatus prepare_preempt_close(QueuePreemptionState &state) noexcept override {
+    state = {};
+    if (registration_id_ == 0) {
+      return QueuePrepareCloseStatus::Ready;
+    }
+    bool cancelled_dispatched_work = false;
+    const QueuePrepareCloseStatus status = command_processor_.prepare_preempt_queue_registration(
+        registration_id_, &cancelled_dispatched_work);
+    if (status == QueuePrepareCloseStatus::Ready) {
+      state.cancelled_dispatched_work = cancelled_dispatched_work;
       registration_id_ = 0;
     }
     return status;
@@ -119,6 +134,7 @@ public:
         .packet_format = request.packet_format,
         .initial_consumer_cursor = request.initial_consumer_cursor,
         .packet_callbacks = callbacks_,
+        .initially_terminal = request.initially_terminal,
         .scheduling_percentage = request.scheduling_percentage,
     });
     if (registration_id == 0) {

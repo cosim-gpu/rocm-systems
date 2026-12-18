@@ -128,9 +128,13 @@ bool MesBlockModel::attach_engine(
       [this](uint64_t read_pointer, uint64_t write_pointer) {
         update_kernel_queue_pointers(read_pointer, write_pointer);
       },
-      [](uint32_t offset, amdgpu::QueuePacketFormat) {
-        return amdgpu::QueueDoorbellBinding{.mode = amdgpu::QueueDoorbellMode::Explicit,
-                                            .offset = offset};
+      [](uint32_t offset, amdgpu::QueuePacketFormat format) {
+        return amdgpu::QueueDoorbellBinding{
+            .mode = amdgpu::QueueDoorbellMode::Explicit,
+            .offset = offset,
+            .last_value = format == amdgpu::QueuePacketFormat::Aql
+                              ? std::numeric_limits<uint64_t>::max()
+                              : 0};
       },
       std::move(make_vm_fault_subscription));
   if (!engine.attach_frontend(registers_.owner(), std::move(sdma_queue_binding_factory),
