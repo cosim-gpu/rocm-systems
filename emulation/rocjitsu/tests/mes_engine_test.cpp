@@ -188,7 +188,8 @@ public:
   void make_next_write_unavailable(uint64_t address) {
     write_failure_.emplace(address, rocjitsu::amdgpu::VmAccessOutcome::Unavailable);
   }
-  void fail_next_write(uint64_t address, rocjitsu::amdgpu::VmAccessOutcome outcome) {
+  void fail_next_write(uint64_t address, rocjitsu::amdgpu::VmAccessOutcome outcome =
+                                             rocjitsu::amdgpu::VmAccessOutcome::Unavailable) {
     write_failure_.emplace(address, outcome);
   }
   void make_next_read_unavailable(uint64_t address) {
@@ -233,6 +234,7 @@ protected:
   static constexpr uint64_t kComputeWritePointer =
       kQueueDescriptor + offsetof(amd_queue_t, write_dispatch_id);
   static constexpr uint64_t kComputeDoorbell = 0x100;
+  static constexpr uint64_t kSdmaDoorbell = 0x180;
   static constexpr uint32_t kFrameDwords = 64;
 
   MesEngineStateTest()
@@ -337,14 +339,12 @@ protected:
     constexpr uint64_t kSdmaRing = 0x13000;
     constexpr uint64_t kSdmaReadPointer = 0x14000;
     constexpr uint64_t kSdmaWritePointer = 0x14008;
-    constexpr uint64_t kSdmaDoorbell = 0x180;
     store<uint32_t>(frame, 0x00040021);
     store<uint32_t>(frame + sizeof(uint32_t), 7);
     store<uint64_t>(frame + 2 * sizeof(uint32_t), kProcessPageTable);
     store<uint64_t>(frame + 10 * sizeof(uint32_t), kProcessContext);
     store<uint64_t>(frame + 20 * sizeof(uint32_t), kMqd);
     store<uint32_t>(frame + 18 * sizeof(uint32_t), kSdmaDoorbell / sizeof(uint32_t));
-    store<uint64_t>(frame + 22 * sizeof(uint32_t), kSdmaWritePointer);
     store<uint32_t>(frame + 28 * sizeof(uint32_t), 2);
     store<uint32_t>(frame + 30 * sizeof(uint32_t), 16);
     store<uint64_t>(frame + 38 * sizeof(uint32_t), kCompletion);
@@ -361,16 +361,18 @@ protected:
     store<uint32_t>(kMqd + 127 * sizeof(uint32_t), 17);
   }
 
-  rocjitsu::amdgpu::MesDoorbellDisposition notify(uint64_t write_pointer) {
-    const rocjitsu::amdgpu::MesKernelQueue queue{.ring_base = kRing,
-                                                 .read_pointer_address = kReadPointer,
+  rocjitsu::amdgpu::MesDoorbellDisposition notify(uint64_t write_pointer, uint64_t ring = kRing,
+                                                  uint64_t read_pointer = kReadPointer,
+                                                  uint64_t doorbell = kMesDoorbell) {
+    const rocjitsu::amdgpu::MesKernelQueue queue{.ring_base = ring,
+                                                 .read_pointer_address = read_pointer,
                                                  .write_pointer_address = 0,
                                                  .ring_dwords = 256,
-                                                 .doorbell_offset = kMesDoorbell,
+                                                 .doorbell_offset = doorbell,
                                                  .active = true};
     const rocjitsu::amdgpu::MesDoorbellContext context([memory = memory_]() { return memory; },
                                                        0x1234, 7);
-    return engine_.notify_doorbell(kMesDoorbell, write_pointer, queue, context);
+    return engine_.notify_doorbell(doorbell, write_pointer, queue, context);
   }
 
   std::shared_ptr<MesTestMemory> memory_ = std::make_shared<MesTestMemory>();
@@ -427,7 +429,7 @@ TEST_F(MesEngineStateTest, RemovePublicationRetryDoesNotReplayTheSemantic) {
   ASSERT_EQ(engine_.active_queues(), 1u);
 
   write_remove_frame(kRing + kFrameDwords * sizeof(uint32_t), 2);
-  memory_->make_next_write_unavailable(physical(kCompletion));
+  memory_->fail_next_write(physical(kCompletion));
   EXPECT_EQ(notify(2 * kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Retry);
   EXPECT_EQ(engine_.active_queues(), 0u);
   EXPECT_EQ(load<uint64_t>(kCompletion), 1u);
@@ -521,7 +523,7 @@ TEST_F(MesEngineStateTest, ComputeQueuesUseFrontendPlacementDoorbellsAndLifecycl
                         .host_base = &doorbell,
                         .last_value = 4};
   write_compute_add_frame(kRing, true, 1);
-  memory_->make_next_write_unavailable(physical(kCompletion));
+  memory_->fail_next_write(physical(kCompletion));
 
   EXPECT_EQ(notify(kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Retry);
   ASSERT_EQ(bindings_.aql->requests.size(), 1u);
@@ -608,8 +610,54 @@ TEST_F(MesEngineStateTest, MalformedSdmaMqdIsRejectedBeforeQueueCommit) {
   EXPECT_EQ(load<uint64_t>(kReadPointer), 0u);
 }
 
+TEST_F(MesEngineStateTest, SecondRingCannotRestoreAnMqdWithAnOutstandingCursorSave) {
+  using rocjitsu::amdgpu::MesDoorbellDisposition;
+  using rocjitsu::amdgpu::VmAccessOutcome;
+  constexpr uint64_t kMqdRptr = kMqd + 3 * sizeof(uint32_t);
+  constexpr uint64_t kRemove = kRing + kFrameDwords * sizeof(uint32_t);
+  const auto restore = [&] {
+    return notify(kFrameDwords, kSchedulerRing, kSchedulerReadPointer, kSchedulerDoorbell);
+  };
+
+  for (const bool fault_on_retry : {false, true}) {
+    SCOPED_TRACE(fault_on_retry);
+    store<uint64_t>(kReadPointer, 0);
+    store<uint64_t>(kSchedulerReadPointer, 0);
+    write_sdma_add_frame(kRing, 1);
+    write_sdma_add_frame(kSchedulerRing, 3);
+    write_remove_frame(kRemove, 2);
+    store<uint32_t>(kRemove + sizeof(uint32_t), kSdmaDoorbell / sizeof(uint32_t));
+    store<uint64_t>(kMqdRptr, 64);
+    ASSERT_EQ(notify(kFrameDwords), MesDoorbellDisposition::Complete);
+    store<uint64_t>(kMqdRptr, 0);
+
+    memory_->fail_next_write(physical(kMqdRptr));
+    ASSERT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Retry);
+    EXPECT_EQ(restore(), MesDoorbellDisposition::Retry);
+    EXPECT_EQ(engine_.active_queues(), 0u);
+    EXPECT_EQ(load<uint64_t>(kCompletion), 1u);
+    EXPECT_EQ(load<uint64_t>(kSchedulerReadPointer), 0u);
+
+    if (fault_on_retry) {
+      memory_->fail_next_write(physical(kMqdRptr), VmAccessOutcome::Faulted);
+      EXPECT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Faulted);
+      EXPECT_EQ(restore(), MesDoorbellDisposition::Faulted);
+      EXPECT_EQ(engine_.active_queues(), 0u);
+      EXPECT_EQ(load<uint64_t>(kCompletion), 1u);
+      EXPECT_EQ(load<uint64_t>(kReadPointer), kFrameDwords);
+      EXPECT_EQ(load<uint64_t>(kSchedulerReadPointer), 0u);
+    } else {
+      ASSERT_EQ(notify(2 * kFrameDwords), MesDoorbellDisposition::Complete);
+      EXPECT_EQ(load<uint64_t>(kMqdRptr), 64u);
+      EXPECT_EQ(restore(), MesDoorbellDisposition::Complete);
+      EXPECT_EQ(engine_.active_queues(), 1u);
+      EXPECT_EQ(load<uint64_t>(kCompletion), 3u);
+    }
+    ASSERT_TRUE(engine_.reset());
+  }
+}
+
 TEST_F(MesEngineStateTest, SdmaAddDoorbellAndRemoveUseTheSharedQueueRegistry) {
-  constexpr uint64_t kSdmaDoorbell = 0x180;
   write_sdma_add_frame(kRing, 1);
 
   EXPECT_EQ(notify(kFrameDwords), rocjitsu::amdgpu::MesDoorbellDisposition::Complete);
