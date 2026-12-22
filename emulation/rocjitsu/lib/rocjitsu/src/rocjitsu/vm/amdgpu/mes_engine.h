@@ -202,6 +202,7 @@ private:
     uint32_t process_id = 0;
     uint32_t queue_id = 0;
     uint32_t engine_id = 0;
+    uint32_t sdma_context_switch_status = 0;
     uint32_t compute_error = 0;
     bool active = false;
     bool aql = false;
@@ -228,6 +229,17 @@ private:
     friend class MesEngine;
     VmAccessOutcome outcome_ = VmAccessOutcome::Malformed;
     std::optional<Queue> queue_;
+  };
+
+  struct SdmaQueueSave {
+    uint64_t mqd_address;
+    uint64_t cursor;
+    std::optional<uint32_t> context_switch_status;
+  };
+
+  struct SdmaQueueResume {
+    QueueHandle handle;
+    uint64_t producer;
   };
 
   struct ComputeQueueSave {
@@ -267,6 +279,8 @@ private:
     VmAccessOutcome terminal_outcome_ = VmAccessOutcome::Malformed;
     uintptr_t source_identity_ = 0;
     uint64_t source_generation_ = 0;
+    std::optional<SdmaQueueSave> sdma_save_;
+    std::optional<SdmaQueueResume> sdma_resume_;
     std::optional<ComputeQueueSave> compute_save_;
     std::optional<QueueResume> queue_resume_;
   };
